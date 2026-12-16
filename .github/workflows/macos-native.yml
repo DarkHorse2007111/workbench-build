@@ -1,0 +1,174 @@
+name: Build macOS app
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_note:
+        description: "备注（可选）"
+        required: false
+  push:
+    tags:
+      - "v*"
+
+permissions: { contents: read }
+
+concurrency:
+  group: macos-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-macos:
+    # A private archive tag must never start another paid build.
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'DarkHorse2007111/workbench-build'
+    # Apple Silicon runner. Private repos bill macOS minutes at 10x.
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/monocode-gpui -> target"
+
+      - name: Install JS deps
+        run: npm ci
+
+      # Failing tests stop the run before the full release build and package.
+      - name: Run native development tests
+        run: npm run native:test:dev
+
+      - name: Run native tests
+        run: npm run native:test
+
+      - name: Build native app
+        run: npm run native:build
+
+      - name: Locate app bundle
+        id: bundle
+        run: |
+          APP="crates/monocode-gpui/target/release/Monocode Native.app"
+          if [ ! -d "$APP" ]; then
+            echo "app bundle not found" >&2
+            ls -la crates/monocode-gpui/target/release/ >&2 || true
+            exit 1
+          fi
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Built version: $VERSION"
+
+      # Bind the designated requirement to the bundle identifier and leaf
+      # certificate so it can remain stable as the binary changes.
+      - name: Sign app (self-signed)
+        env:
+          P12_BASE64: ${{ secrets.MONOCODE_SELF_SIGNED_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MONOCODE_SELF_SIGNED_P12_PASSWORD }}
+          IDENTITY: Monocode Native Self-Signed
+        run: |
+          set -euo pipefail
+          if [ -z "$P12_BASE64" ] || [ -z "$P12_PASSWORD" ]; then
+            echo "Signing secrets are missing" >&2
+            exit 1
+          fi
+          APP="crates/monocode-gpui/target/release/Monocode Native.app"
+          KEYCHAIN="$RUNNER_TEMP/monocode-signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          P12="$RUNNER_TEMP/monocode-signing.p12"
+          CERT="$RUNNER_TEMP/monocode-signing.pem"
+          cleanup() {
+            security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
+            rm -f "$P12" "$CERT"
+          }
+          trap cleanup EXIT
+          umask 077
+          printf '%s' "$P12_BASE64" | base64 --decode > "$P12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN"
+          security import "$P12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          rm -f "$P12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security find-certificate -c "$IDENTITY" -p "$KEYCHAIN" > "$CERT"
+          FINGERPRINT=$(openssl x509 -in "$CERT" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)
+          CERT_SHA256=$(openssl x509 -in "$CERT" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d : | tr a-f A-F)
+          [[ "$CERT_SHA256" == D1A7F188FE1A8D25A1BBCE3D8CC42E34B6149AA32B226C138D4B454563277015 ]] || {
+            echo "::error::Unexpected signing certificate"
+            exit 1
+          }
+          openssl x509 -in "$CERT" -checkend 0 -noout
+          openssl x509 -in "$CERT" -checkend 7776000 -noout || echo "::warning::Signing certificate expires within 90 days"
+          REQUIREMENT="identifier \"dev.usemono.gpui\" and certificate leaf = H\"$FINGERPRINT\""
+          # Trusting the certificate in the system store is not needed to sign
+          # and prompts for authorization that hangs headless CI runners.
+          # Omit -v because untrusted self-signed certs are filtered out as CSSMERR_TP_NOT_TRUSTED.
+          security find-identity -p codesigning "$KEYCHAIN" | grep -F "$FINGERPRINT"
+          perl -e 'alarm shift; exec @ARGV' 900 \
+            codesign --force --deep --options runtime --timestamp=none \
+            --keychain "$KEYCHAIN" \
+            --sign "$FINGERPRINT" \
+            --identifier dev.usemono.gpui \
+            --requirements "=designated => $REQUIREMENT" \
+            --entitlements crates/monocode-gpui/macos/Entitlements.plist \
+            "$APP"
+          security delete-keychain "$KEYCHAIN"
+          codesign --verify --deep --strict -R="$REQUIREMENT" "$APP"
+          REQ=$(codesign -d -r- "$APP" 2>&1)
+          echo "$REQ"
+          echo "$REQ" | grep -Fiq "$REQUIREMENT" || {
+            echo "Designated requirement is not identifier + certificate" >&2
+            exit 1
+          }
+          if echo "$REQ" | grep -q 'cdhash'; then
+            echo "Designated requirement still uses cdhash" >&2
+            exit 1
+          fi
+          codesign -d --entitlements - "$APP"
+
+      - name: Package
+        run: |
+          APP="crates/monocode-gpui/target/release/Monocode Native.app"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "Monocode-Native-${{ steps.bundle.outputs.version }}.zip"
+
+      - name: Verify packaged signature, entitlements and build identity
+        env:
+          VERSION: ${{ steps.bundle.outputs.version }}
+        run: |
+          set -euo pipefail
+          ZIP="Monocode-Native-$VERSION.zip"
+          CHECK=$(mktemp -d "$RUNNER_TEMP/check.XXXXXXXX")
+          trap 'rm -rf "$CHECK"' EXIT
+          unzip -tq "$ZIP"
+          ditto -x -k "$ZIP" "$CHECK"
+          APP="$CHECK/Monocode Native.app"
+          codesign --verify --deep --strict -R='identifier "dev.usemono.gpui" and certificate leaf = H"59fb1d01825509899c98042090c22713bdd15dd4"' "$APP"
+          codesign -d --extract-certificates="$CHECK/leaf" "$APP"
+          codesign -d --entitlements - --xml "$APP" > "$CHECK/signed.plist"
+          python3 - "$CHECK/signed.plist" <<'PY'
+          import plistlib, sys
+          from pathlib import Path
+          policy = Path("crates/monocode-gpui/macos/Entitlements.plist")
+          if plistlib.loads(Path(sys.argv[1]).read_bytes()) != plistlib.loads(policy.read_bytes()):
+              sys.exit("Signed entitlements differ from native policy")
+          PY
+          python3 scripts/native-archive.py record "$CHECK/leaf0" "$ZIP" "$VERSION" "$GITHUB_RUN_ID" "$GITHUB_RUN_NUMBER" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Monocode-Native-${{ steps.bundle.outputs.version }}
+          path: |
+            Monocode-Native-${{ steps.bundle.outputs.version }}.zip
+            signed-build.json
+          if-no-files-found: error
+          retention-days: 14

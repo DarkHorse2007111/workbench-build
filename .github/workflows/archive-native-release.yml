@@ -1,0 +1,114 @@
+name: Archive signed native release
+
+on:
+  workflow_dispatch:
+    inputs:
+      mirror_run_id:
+        description: Successful macos-native.yml dispatch on the public mirror
+        required: true
+        type: string
+      release_tag:
+        description: vX.Y.Z or vX.Y.Z-build.RUN_ID
+        required: true
+        type: string
+      source_sha:
+        description: Full private source commit matching the orphan snapshot
+        required: true
+        type: string
+      version:
+        description: Native version (X.Y.Z)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: archive-native-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    if: github.repository == 'DarkHorse2007111/workbench' && github.event.repository.private && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      MIRROR: DarkHorse2007111/workbench-build
+      RUN_ID: ${{ inputs.mirror_run_id }}
+      SOURCE: ${{ inputs.source_sha }}
+      TAG: ${{ inputs.release_tag }}
+      VERSION: ${{ inputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /scripts/native-archive.py
+            /scripts/native-archive.test.py
+          sparse-checkout-cone-mode: false
+
+      - name: Test archive checks
+        run: python3 -I scripts/native-archive.test.py
+
+      - name: Resolve private source without running its code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ && "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = private
+          mkdir archive
+          cd archive
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$SOURCE" > source.json
+          jq -e --arg sha "$SOURCE" '.sha == $sha' source.json >/dev/null
+
+      # Fine-grained token restricted to the mirror: Actions and Contents read only.
+      - name: Fetch mirror evidence and original artifact bytes
+        env:
+          GH_TOKEN: ${{ secrets.MIRROR_ACTIONS_READ_TOKEN }}
+        run: |
+          cd archive
+          test "$(gh api "repos/$MIRROR" --jq .visibility)" = public
+          api="repos/$MIRROR/actions/runs/$RUN_ID"
+          gh api "$api" > run.json
+          head=$(jq -er '.head_sha | select(test("^[a-f0-9]{40}$"))' run.json)
+          gh api "repos/$MIRROR/git/commits/$head" > mirror.json
+          gh api "$api/artifacts?per_page=100" > artifacts.json
+          id=$(jq -er --arg name "Monocode-Native-$VERSION" '
+            [.artifacts[] | select(.name == $name and .expired == false)]
+            | select(length == 1) | .[0].id' artifacts.json)
+          [[ "$id" =~ ^[0-9]+$ ]]
+          gh api "repos/$MIRROR/actions/artifacts/$id/zip" > artifact.zip
+
+      - name: Verify run, identical trees, artifact digest, ZIP, signature record and Mach-O
+        run: |
+          cd archive
+          python3 -I ../scripts/native-archive.py archive "$TAG" "$VERSION" "$RUN_ID"
+          sha256sum --check SHA256SUMS.txt
+
+      - name: Reserve new tag and verify all draft assets before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd archive
+          test "$(gh api "repos/$GH_REPO" --jq .visibility)" = private
+          # POST fails if the ref already exists, even under a concurrent publisher.
+          gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SOURCE" >/dev/null
+          zip="Monocode-Native-$VERSION.zip"
+          gh release create "$TAG" --verify-tag --draft --title "Monocode Native $VERSION (run $RUN_ID)" \
+            --notes "Signed arm64 build from $MIRROR run $RUN_ID, source $SOURCE." \
+            "$zip" SHA256SUMS.txt build-manifest.json
+          gh release view "$TAG" --json assets > assets.json
+          jq -e '.assets | length == 3' assets.json >/dev/null
+          for file in "$zip" SHA256SUMS.txt build-manifest.json; do
+            hash=$(sha256sum "$file" | cut -d' ' -f1)
+            jq -e --arg file "$file" --arg digest "sha256:$hash" \
+              '.assets[] | select(.name == $file and .state == "uploaded" and .digest == $digest)' assets.json >/dev/null
+          done
+          gh release edit "$TAG" --draft=false
+          gh release view "$TAG" --json url,isDraft,assets

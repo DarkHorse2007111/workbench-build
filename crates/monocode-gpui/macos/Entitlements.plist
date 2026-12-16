@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Hardened-runtime policy for the self-signed app (dev.usemono.gpui).
+	     CI checks the signed entitlements equal this file, and
+	     scripts/bundle-native-macos.test.mjs pins the audited key set. -->
+
+	<!-- Code generation. Audit 2026-12: nothing in the macOS process JITs today.
+	     rquickjs runs QuickJS (a bytecode interpreter); WKWebView JITs inside
+	     WebKit's own WebContent process; GPUI's runtime Metal shaders compile in
+	     MTLCompilerService; agent CLIs (node, bun) carry their own signatures.
+	     Kept to match the Tauri app until a signed build is smoke-tested
+	     without them; removing either needs that test, not just a CI pass. -->
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
+
+	<!-- Under the hardened runtime TCC charges child processes (agents,
+	     osascript, recorders) to this app, so the app itself must hold these:
+	     Apple Events for automation, microphone and camera for user-requested
+	     capture. -->
+	<key>com.apple.security.automation.apple-events</key>
+	<true/>
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+	<key>com.apple.security.device.camera</key>
+	<true/>
+
+	<!-- The self-signed certificate has no Team ID, so library validation would
+	     reject every non-Apple library mapped into the process. The bundle
+	     embeds none today, but system-loaded third-party plug-ins (for example
+	     audio components used while recording) would fail to load. Required
+	     for as long as the app is not signed with a Developer ID team. -->
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+</dict>
+</plist>
